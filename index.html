@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SQLite Local Browser</title>
+    <!-- Carga de Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Carga de la librería sql.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+    <style>
+        /* Estilos personalizados para el contenedor de la aplicación */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f7f7;
+        }
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+        }
+        /* Estilos para que el área de resultados se vea bien */
+        #output {
+            white-space: pre-wrap;
+            word-wrap: break-word;
+            min-height: 150px;
+            max-height: 40vh;
+            overflow-y: auto;
+            font-family: monospace;
+            background-color: #1e293b; /* slate-800 */
+            color: #f0f9ff; /* sky-50 */
+        }
+        /* Estilos para tablas dentro del resultado */
+        #output table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 1rem;
+        }
+        #output th, #output td {
+            border: 1px solid #334155; /* slate-700 */
+            padding: 8px;
+            text-align: left;
+        }
+        #output th {
+            background-color: #334155; /* slate-700 */
+            color: #e2e8f0;
+            font-weight: 600;
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8">
+    <div class="container bg-white shadow-2xl rounded-xl p-6 md:p-10">
+        <h1 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2">SQLite Browser Local (In-Browser)</h1>
+        <p class="text-sm text-gray-600 mb-6">
+            Esta aplicación usa <code>sql.js</code> y <strong>IndexedDB</strong> para simular una base de datos local persistente.
+            La escritura directa a archivos locales está bloqueada por seguridad del navegador. La base de datos se guarda automáticamente en tu navegador.
+        </p>
+
+        <!-- Área de Estado e Inicialización -->
+        <div id="status" class="mb-4 p-3 rounded-lg bg-yellow-100 text-yellow-800 hidden">Cargando la base de datos...</div>
+
+        <!-- Terminal de Comandos SQL -->
+        <div class="mb-6">
+            <label for="sql_input" class="block text-lg font-medium text-gray-700 mb-2">Comando SQL:</label>
+            <textarea id="sql_input" rows="5" placeholder="Ej: CREATE TABLE users (id INT, name TEXT); o INSERT INTO users VALUES (1, 'Alice'); o SELECT * FROM users;"
+                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-sky-500 focus:border-sky-500 transition duration-150 text-gray-900"></textarea>
+            <button onclick="executeSql()"
+                class="mt-3 w-full sm:w-auto px-6 py-2 bg-sky-600 text-white font-semibold rounded-lg shadow-md hover:bg-sky-700 transition duration-200 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:ring-offset-2">
+                Ejecutar SQL
+            </button>
+        </div>
+
+        <!-- Botones de Gestión de Archivos (Simulación) -->
+        <div class="flex flex-wrap gap-4 mb-6 border-t pt-4">
+            <button id="save_btn" onclick="downloadDatabase()"
+                class="flex-1 px-4 py-2 bg-emerald-600 text-white font-semibold rounded-lg shadow-md hover:bg-emerald-700 transition duration-200 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-offset-2">
+                Descargar .sqlite (Guardar Archivo)
+            </button>
+            <label for="file_input" class="flex-1 cursor-pointer">
+                <div class="text-center px-4 py-2 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 transition duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2">
+                    Cargar .sqlite (Desde Archivo)
+                </div>
+                <input type="file" id="file_input" class="hidden" accept=".sqlite, .db" onchange="loadDatabaseFromFile(event)">
+            </label>
+            <button onclick="clearDatabaseAndStorage()"
+                class="flex-1 px-4 py-2 bg-red-600 text-white font-semibold rounded-lg shadow-md hover:bg-red-700 transition duration-200 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2">
+                Limpiar DB Local
+            </button>
+        </div>
+
+        <!-- Área de Resultados -->
+        <div class="mt-6">
+            <h2 class="text-xl font-medium text-gray-700 mb-3">Resultados y Mensajes:</h2>
+            <pre id="output" class="p-4 rounded-lg text-sm border border-gray-300"></pre>
+        </div>
+
+        <!-- Footer / Mensaje de estado de IndexedDB -->
+        <div class="mt-4 text-xs text-gray-500 text-center border-t pt-4">
+            <span id="indexeddb_status"></span>
+        </div>
+    </div>
+
+    <script type="text/javascript">
+        // Base de datos y objeto SQL
+        let db = null;
+        let SQL = null;
+        const DB_NAME = "local_sqlite_db";
+        const STORE_NAME = "db_data";
+        const DB_KEY = "sqlite_file";
+        const STATUS_ELEM = document.getElementById('status');
+        const OUTPUT_ELEM = document.getElementById('output');
+        const INDEXEDDB_STATUS_ELEM = document.getElementById('indexeddb_status');
+
+        /**
+         * Maneja el logging de errores y mensajes en el área de resultados.
+         * @param {string} message Mensaje a mostrar.
+         * @param {boolean} isError Indica si es un error.
+         */
+        function log(message, isError = false) {
+            console.log(message);
+            const color = isError ? 'text-red-400' : 'text-green-400';
+            const prefix = isError ? '[ERROR] ' : '[INFO] ';
+            OUTPUT_ELEM.innerHTML = `<div class="${color} p-2">${prefix}${message}</div>` + OUTPUT_ELEM.innerHTML;
+        }
+
+        /**
+         * Inicializa la librería SQL.js y carga la DB desde IndexedDB.
+         */
+        async function initSqlite() {
+            STATUS_ELEM.classList.remove('hidden');
+            STATUS_ELEM.textContent = "Cargando librería SQLite...";
+            
+            try {
+                // Configura la ruta del archivo WASM
+                const sqlPromise = initSqlJs({
+                    locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${file}`
+                });
+
+                SQL = await sqlPromise;
+
+                // Intenta cargar la base de datos existente
+                const savedData = await loadDatabaseFromIndexedDB();
+
+                if (savedData) {
+                    db = new SQL.Database(savedData);
+                    log("Base de datos cargada desde IndexedDB.", false);
+                } else {
+                    db = new SQL.Database(); // Crea una nueva DB vacía
+                    log("Nueva base de datos inicializada (no se encontraron datos guardados).", false);
+                }
+                
+                STATUS_ELEM.classList.add('hidden');
+                // Intenta ejecutar un comando de prueba (ej: mostrar tablas)
+                try {
+                    executeSql("SELECT name FROM sqlite_master WHERE type='table';");
+                } catch (e) {
+                    // Ignorar errores si la DB está realmente vacía
+                    OUTPUT_ELEM.innerHTML = `<div class="text-gray-400 p-2">[INFO] Base de datos lista. ¡Escribe tu primer comando!</div>`;
+                }
+
+            } catch (e) {
+                log(`Fallo al inicializar SQL.js. Asegúrate de que el entorno permita cargar recursos (WebAssembly/Worker). Error: ${e.message}`, true);
+                STATUS_ELEM.textContent = "Error de inicialización. Revisa la consola.";
+            }
+        }
+
+        /**
+         * Guarda el estado actual de la DB en IndexedDB.
+         */
+        async function saveDatabaseToIndexedDB() {
+            if (!db) {
+                log("Base de datos no inicializada. No se pudo guardar.", true);
+                return;
+            }
+
+            try {
+                // Obtiene los datos binarios de la base de datos
+                const data = db.export();
+                
+                // Abre o crea la base de datos IndexedDB
+                const openRequest = indexedDB.open(DB_NAME, 1);
+
+                openRequest.onupgradeneeded = function(e) {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains(STORE_NAME)) {
+                        db.createObjectStore(STORE_NAME);
+                    }
+                };
+
+                openRequest.onsuccess = function(e) {
+                    const idb = e.target.result;
+                    const transaction = idb.transaction([STORE_NAME], "readwrite");
+                    const store = transaction.objectStore(STORE_NAME);
+                    
+                    // Almacena los datos binarios (Uint8Array)
+                    const putRequest = store.put(data, DB_KEY);
+                    
+                    putRequest.onsuccess = () => {
+                        INDEXEDDB_STATUS_ELEM.textContent = `Guardado automático exitoso a IndexedDB: ${new Date().toLocaleTimeString()}`;
+                    };
+
+                    putRequest.onerror = (e) => {
+                        log(`Error al guardar en IndexedDB: ${e.target.error.name}`, true);
+                    };
+                };
+
+                openRequest.onerror = (e) => {
+                    log(`Error de apertura de IndexedDB: ${e.target.error.name}`, true);
+                };
+
+            } catch (e) {
+                log(`Error al exportar y guardar la DB: ${e.message}`, true);
+            }
+        }
+
+        /**
+         * Carga el estado de la DB desde IndexedDB.
+         * @returns {Uint8Array | null} Datos binarios de la DB o null.
+         */
+        function loadDatabaseFromIndexedDB() {
+            return new Promise((resolve) => {
+                const openRequest = indexedDB.open(DB_NAME, 1);
+
+                openRequest.onupgradeneeded = function(e) {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains(STORE_NAME)) {
+                        db.createObjectStore(STORE_NAME);
+                    }
+                };
+
+                openRequest.onsuccess = function(e) {
+                    const idb = e.target.result;
+                    const transaction = idb.transaction([STORE_NAME], "readonly");
+                    const store = transaction.objectStore(STORE_NAME);
+                    
+                    const getRequest = store.get(DB_KEY);
+                    
+                    getRequest.onsuccess = () => {
+                        resolve(getRequest.result || null);
+                    };
+
+                    getRequest.onerror = (e) => {
+                        log(`Error al cargar desde IndexedDB: ${e.target.error.name}`, true);
+                        resolve(null);
+                    };
+                };
+
+                openRequest.onerror = (e) => {
+                    log(`Error de apertura de IndexedDB: ${e.target.error.name}`, true);
+                    resolve(null);
+                };
+            });
+        }
+        
+        /**
+         * Convierte el resultado de SQL a una tabla HTML.
+         * @param {Array<Object>} results El array de resultados de db.exec()
+         * @returns {string} Código HTML de la tabla.
+         */
+        function formatResultsToHtml(results) {
+            if (!results || results.length === 0) {
+                return 'No hay resultados que mostrar o es una operación DML (INSERT, UPDATE, DELETE).';
+            }
+
+            let html = '';
+            results.forEach(result => {
+                html += '<table><thead><tr>';
+                // Encabezados de columna
+                result.columns.forEach(col => {
+                    html += `<th>${col}</th>`;
+                });
+                html += '</tr></thead><tbody>';
+                
+                // Filas de datos
+                result.values.forEach(row => {
+                    html += '<tr>';
+                    row.forEach(value => {
+                        html += `<td>${value === null ? 'NULL' : value}</td>`;
+                    });
+                    html += '</tr>';
+                });
+                
+                html += '</tbody></table>';
+            });
+            return html;
+        }
+
+        /**
+         * Ejecuta el comando SQL ingresado por el usuario.
+         */
+        async function executeSql() {
+            if (!db) {
+                log("Base de datos no está lista. Intenta recargar.", true);
+                return;
+            }
+
+            const inputElem = document.getElementById('sql_input');
+            const sql = inputElem.value.trim();
+
+            if (!sql) return;
+
+            OUTPUT_ELEM.innerHTML = `<div class="text-gray-400 p-2">Ejecutando: ${sql}</div>`;
+
+            try {
+                // Ejecuta el comando
+                const results = db.exec(sql);
+                
+                // Si la ejecución fue exitosa y es una consulta (SELECT)
+                if (results && results.length > 0) {
+                    OUTPUT_ELEM.innerHTML = formatResultsToHtml(results);
+                    log(`Consulta ejecutada con éxito. ${results[0].values.length} filas encontradas.`, false);
+                } else {
+                    // Es un comando DML (CREATE, INSERT, UPDATE, DELETE) o no devuelve resultados
+                    const changes = db.getRowsModified();
+                    OUTPUT_ELEM.innerHTML = `<div class="text-green-400 p-2">Comando ejecutado con éxito. Filas afectadas: ${changes}</div>`;
+                    log(`Comando ejecutado con éxito. Filas afectadas: ${changes}`, false);
+                }
+                
+                // Después de cualquier modificación, guarda automáticamente en IndexedDB
+                await saveDatabaseToIndexedDB();
+
+            } catch (e) {
+                log(`Error SQL: ${e.message}`, true);
+                // Si hay un error, el último estado de IndexedDB no se sobrescribe
+            }
+        }
+
+        /**
+         * Limpia la base de datos actual (en memoria) y el almacenamiento persistente (IndexedDB).
+         */
+        function clearDatabaseAndStorage() {
+            if (db) {
+                db.close();
+            }
+            db = new SQL.Database(); // Crea una nueva instancia en blanco
+
+            const deleteRequest = indexedDB.deleteDatabase(DB_NAME);
+            
+            deleteRequest.onsuccess = () => {
+                log("Base de datos de IndexedDB eliminada. Nueva DB vacía inicializada.", false);
+                OUTPUT_ELEM.innerHTML = `<div class="text-gray-400 p-2">DB limpia.</div>`;
+                INDEXEDDB_STATUS_ELEM.textContent = `Almacenamiento local limpio.`;
+            };
+
+            deleteRequest.onerror = (e) => {
+                log(`Error al limpiar IndexedDB: ${e.target.error.name}`, true);
+            };
+        }
+
+        /**
+         * Simula el guardado de un archivo local al descargar el contenido de la DB.
+         */
+        function downloadDatabase() {
+            if (!db) {
+                log("Base de datos no inicializada.", true);
+                return;
+            }
+            try {
+                const data = db.export();
+                const buffer = data.buffer;
+                const blob = new Blob([buffer], { type: "application/x-sqlite3" });
+                const url = URL.createObjectURL(blob);
+                
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "mi_base_de_datos.sqlite";
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                log("Base de datos descargada como 'mi_base_de_datos.sqlite'.", false);
+            } catch (e) {
+                log(`Error al descargar la base de datos: ${e.message}`, true);
+            }
+        }
+
+        /**
+         * Carga una base de datos desde un archivo subido por el usuario.
+         * @param {Event} event Evento de cambio del input de archivo.
+         */
+        async function loadDatabaseFromFile(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            STATUS_ELEM.textContent = "Cargando archivo de base de datos...";
+            STATUS_ELEM.classList.remove('hidden');
+
+            const reader = new FileReader();
+            reader.onload = async function() {
+                try {
+                    const Uints = new Uint8Array(reader.result);
+                    if (db) db.close(); // Cierra la DB actual
+                    db = new SQL.Database(Uints); // Crea la nueva DB a partir del archivo
+
+                    // Guardar la nueva DB en IndexedDB para persistencia
+                    await saveDatabaseToIndexedDB();
+                    
+                    log(`Base de datos cargada desde el archivo "${file.name}" y guardada en IndexedDB.`, false);
+                    executeSql("SELECT name FROM sqlite_master WHERE type='table';");
+                } catch (e) {
+                    log(`Error al procesar el archivo DB: ${e.message}`, true);
+                } finally {
+                    STATUS_ELEM.classList.add('hidden');
+                    event.target.value = ''; // Limpia el input de archivo
+                }
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        // Inicia la aplicación al cargar la ventana
+        window.onload = initSqlite;
+
+    </script>
+</body>
+</html>
